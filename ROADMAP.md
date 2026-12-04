@@ -573,17 +573,19 @@ Phase 3.2 is done. Phase 3 is not: 3.3 (password change) is next.
       firmware's `isDeleted()` latch stops further sends on a 404 without touching the radio
       again, which is this note acted on rather than just written down. Left unticked until
       now purely because 5.6 landed in a later pass and nothing came back to check this box
-- [ ] Test: delete a paired device and confirm the records are gone from Postgres, the vault
+- [x] Test: delete a paired device and confirm the records are gone from Postgres, the vault
       entry is gone, and the `DEVICE_ID` can be registered again; delete an orphan and an
       unregistered device and confirm each takes its one step and no more; kill the vault
       write after the server delete and confirm the device lands in `UNREGISTERED` rather than
       anywhere new; confirm a second account gets 404 deleting the first account's device
-> **The server half is automated** in `backend/test/devices.test.ts`: records, both grant
-> directions and queued commands are gone from Postgres after a delete, the `DEVICE_ID`
+> Both halves are automated. `backend/test/devices.test.ts` covers the server: records, both
+> grant directions and queued commands are gone from Postgres after a delete, the `DEVICE_ID`
 > registers again, a second account's 404 is byte-identical to a nonexistent device's, and a
-> deleted device uploading gets the 404 firmware latches on. **The vault half is not**: the
-> orphan and unregistered single-step paths and the killed-vault-write case are client code
-> with no harness that reaches a screen, so the box stays open.
+> deleted device uploading gets the 404 firmware latches on. For the client, the two-step order
+> moved out of the screen into `app/src/lib/delete-device.js`, with the server call and the vault
+> passed in, and `frontend/test/delete-device.test.js` covers the orphan and unregistered single
+> steps, a failed vault read or write after the server delete (lands in `UNREGISTERED`, retry
+> finishes) and the 404 fold. The screen itself is still not walked in a browser.
 
 > **The client half is built and not yet walked.** `deleteDevice` in `app/src/lib/api.js` folds
 > a 404 into success, for the reason the item two above gives: the endpoint answers 404 for

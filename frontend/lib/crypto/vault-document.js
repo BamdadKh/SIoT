@@ -556,12 +556,9 @@ export function secretForSeq(entry, seq) {
 }
 
 /**
- * Forgets a device locally. The server keeps the row (nothing here calls a
- * delete endpoint, and there is not one), so this is "stop tracking it", not
- * "destroy it": the `DEVICE_ID` stays registered and any board still holding the
- * secret can still upload. Removing the secret from the vault does mean those
- * uploads become permanently unreadable, which is the honest consequence and
- * belongs in the confirmation copy rather than in a comment.
+ * Forgets a device's vault entry. This is one half of a delete: the server row
+ * goes by `DELETE /devices/:id`, and `app/src/lib/delete-device.js` fixes the
+ * order. Used alone it would leave an orphan, whose records can never be read.
  *
  * @param {{ devices: Array }} doc
  * @param {string} deviceId base64url

@@ -7,6 +7,7 @@ import {
   DEVICE_NAME_MAX_LENGTH,
 } from '@siot/crypto';
 import { ApiError, deleteDevice } from '../lib/api.js';
+import { deleteInOrder } from '../lib/delete-device.js';
 import { loadVault, storeVault, VaultRollbackError } from '../lib/vault-store.js';
 import { useVaultDevices } from '../lib/use-vault-devices.js';
 import { ORPHAN, PAIRED, UNREGISTERED } from '../lib/device-list.js';
@@ -405,19 +406,8 @@ function RenameSection({ username, device, reload }) {
 /**
  * Deleting a device (roadmap 4.9).
  *
- * **A delete is two deletes and nothing can make them one transaction.** The
- * server row goes by `DELETE /devices/:id` and the vault entry by an ordinary
- * `PUT /vault`, so the order is chosen the way 4.4 chose the provisioning
- * order: by which half-finished state a person can be left holding. The server
- * row goes first. A vault write that then fails leaves the device
- * `UNREGISTERED`, a state the list already renders and which costs nothing to
- * finish from. The other order manufactures an `ORPHAN`: records nothing can
- * ever decrypt, storage nothing can reclaim, and a `DEVICE_ID` that can never be
- * registered again because the row still holds the primary key. One order is
- * recoverable and the other creates exactly the state delete exists to escape.
- *
- * The two mismatch states each collapse to one of those steps: an orphan has no
- * vault entry to remove, and an unregistered device has no server row to delete.
+ * A delete is two deletes; their order, and why the server row goes first, is in
+ * `lib/delete-device.js`.
  *
  * The confirmation is shaped like the occupied-board override in `AddDevice`,
  * because it is the same species of thing: not armed by default, armed only by a
@@ -447,42 +437,29 @@ function DeleteSection({ username, device, reload, onDeleted }) {
   async function handleDelete() {
     setError(null);
 
-    let serverGone = false;
     try {
-      if (onServer) {
-        setBusy('Deleting the server record');
-        await deleteDevice(device.id);
-        serverGone = true;
-      }
-
-      if (inVault) {
-        setBusy('Rewriting your vault');
-        // Re-read rather than writing from what this screen loaded: the same
-        // discipline every other vault write here uses, since a write built on
-        // a stale version is a 409.
-        const { version, document } = await loadVault(username);
-        // Already absent is the goal state, not a failure. A retry after a
-        // vault write whose response was lost must not report an error for
-        // something that has in fact been achieved; same rule as the 404
-        // `deleteDevice` folds into success.
-        if (findDevice(document, device.id)) {
-          await storeVault(username, version, removeDevice(document, device.id));
-        }
-      }
+      const removed = await deleteInOrder(device, {
+        deleteFromServer: deleteDevice,
+        loadVault: () => loadVault(username),
+        storeVault: (version, document) => storeVault(username, version, document),
+        findDevice,
+        removeDevice,
+        onStep: (step) =>
+          setBusy(step === 'server' ? 'Deleting the server record' : 'Rewriting your vault'),
+      });
 
       setBusy(null);
       // The id travels with it: the device is gone from both places by now, so
       // the completed state has nothing left to look it up from, and erasing the
       // board needs exactly that value to hand the board's compare-and-swap.
-      onDeleted({ id: device.id, name: device.name, fromServer: onServer, fromVault: inVault });
+      onDeleted({ id: device.id, name: device.name, ...removed });
     } catch (failure) {
       setBusy(null);
-      setError(describeDelete(failure, serverGone && inVault));
-      // The server row went and the vault entry did not. That is the
-      // recoverable half the order above was chosen for, and it is now an
+      setError(describeDelete(failure.cause, failure.halfDone));
+      // The server row went and the vault entry did not. That is now an
       // `UNREGISTERED` device: show it as what it has become, so the section
       // re-renders offering the one step that is left.
-      if (serverGone && inVault) await reload();
+      if (failure.halfDone) await reload();
     }
   }
 
