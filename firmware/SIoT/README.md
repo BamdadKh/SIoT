@@ -128,11 +128,32 @@ pinned devices is a known open problem (design 15.1) rather than something this 
 solve; pinning the certificate is strictly narrower than pinning its SPKI, so this errs
 towards refusing rather than accepting.
 
+## Reading another device
+
+If the owner has granted this device read access to another (from the other device's page),
+it can read that device's records directly:
+
+```cpp
+void onReading(const SIoTRecord &record) {
+  double temperature;
+  if (record.getDouble("temp_c", &temperature)) { /* ... */ }
+}
+
+siot.readGrantedLatest(SOURCE_DEVICE_ID, onReading);        // the newest reading
+siot.readGranted(SOURCE_DEVICE_ID, onReading, &cursor);     // or walk the history
+```
+
+`examples/GrantReader` is a complete sketch. A server cannot forge a reading but it can hold
+new ones back, so decide which way an actuator fails when the data goes stale. `NoGrant`
+means there is no grant this board can open: none was made, or this board's secret has been
+rotated since. The records of a source's notifications use another key and are passed over.
+
 ## What it will not do
 
-It derives both keys at `begin()` and zeroes `DEVICE_SECRET` immediately. There is no
-accessor for the signing key, no way to sign an arbitrary message, no way to decrypt a
-record, and no command that reads the secret back out. A device only ever writes.
+It derives its keys at `begin()` and zeroes `DEVICE_SECRET` immediately. There is no
+accessor for the signing key, no way to sign an arbitrary message, no way to decrypt its own
+records, and no command that reads the secret back out. The only records it decrypts are
+another device's, through a grant.
 
 `docs/protocol.md` is the byte-level contract this implements, with test vectors. Anything
 that reproduces them is accepted by the server on exactly the same terms as this library.

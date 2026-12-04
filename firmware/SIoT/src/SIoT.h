@@ -12,6 +12,7 @@
  *   encryption       AES-256-GCM, hardware accelerated, with the design 7.3 AAD
  *   signing          Ed25519 over AAD || nonce || ciphertext
  *   upload           POST /siot/records over TLS with a pinned certificate
+ *   grants           reading another device's records, if its owner granted it
  *
  * `begin()` takes no credentials, and that is the point of the whole
  * provisioning path (design 6): on the supported path the device already has
@@ -32,8 +33,9 @@
  *
  * It never reads `DEVICE_SECRET` back out to anything: it derives the two keys
  * at `begin()` and zeroes the secret immediately. There is no accessor for the
- * signing key, no way to sign an arbitrary message, and no way to decrypt a
- * record. A device only ever writes.
+ * signing key and no way to sign an arbitrary message. The only records it can
+ * decrypt are another device's, through a grant its owner made (design 9), and
+ * never its own.
  */
 
 #ifndef SIOT_H
@@ -113,6 +115,8 @@ enum class SIoTStatus : uint8_t {
   SequenceRefused,
   /** A 5xx. The server is having a bad day; this one is worth retrying. */
   ServerFailure,
+  /** `readGranted`: the server holds no grant from that device to this one. */
+  NoGrant,
 };
 
 /** For logging. Returns a static string; never null. */
@@ -138,6 +142,30 @@ class SIoTCommand {
   const uint8_t *args_ = nullptr;
   size_t argsLen_ = 0;
 };
+
+/**
+ * One record of a granted device, decrypted, valid only inside the handler.
+ * Readings are read by name, as on a command. `timestamp()` is the source
+ * device's own clock and is 0 if it has none.
+ */
+class SIoTRecord {
+ public:
+  uint64_t seq() const { return seq_; }
+  uint32_t timestamp() const { return timestamp_; }
+  bool getInt(const char *name, long long *out) const;
+  bool getBool(const char *name, bool *out) const;
+  bool getDouble(const char *name, double *out) const;
+  bool getText(const char *name, char *out, size_t capacity) const;
+
+ private:
+  friend class SIoTClient;
+  uint64_t seq_ = 0;
+  uint32_t timestamp_ = 0;
+  const uint8_t *readings_ = nullptr;
+  size_t readingsLen_ = 0;
+};
+
+typedef void (*SIoTRecordHandler)(const SIoTRecord &record);
 
 /** Called once per new command. Keep it short; the radio is on. */
 typedef void (*SIoTCommandHandler)(const SIoTCommand &command);
@@ -256,6 +284,35 @@ class SIoTClient {
    */
   SIoTStatus pollCommands(SIoTCommandHandler handler);
 
+  /**
+   * Reads another device's records through a grant (roadmap 8.3, design 9.4),
+   * oldest first, starting after `*cursor`. `handler` runs once per record that
+   * opens, and `*cursor` moves past everything consumed, so calling again
+   * continues where this stopped. Start it at 0 for the whole history.
+   *
+   * The cursor lives wherever the sketch keeps it. Records that do not open
+   * (the source's notifications, which use another key) are passed over for
+   * good: records sent after the source rotated, read before it granted again,
+   * are only seen by going back to an earlier cursor.
+   *
+   * @param sourceDeviceId the other device's id, base64url, as its page shows it.
+   * @param limit          records per call, 1 to 8.
+   */
+  SIoTStatus readGranted(const char *sourceDeviceId, SIoTRecordHandler handler, uint64_t *cursor,
+                         uint8_t limit = 4);
+
+  /**
+   * The newest reading the server offers, handed to `handler` once. Not at all
+   * if none of the last few records opens, and the status is still `Ok`: do not
+   * leave an output in whatever state an earlier call put it.
+   *
+   * "Newest the server offers" is the honest limit: a server cannot forge a
+   * record, but it can withhold new ones, and this device has no way to tell.
+   * Check `timestamp()` or remember `seq()` before acting on a reading, and do
+   * not let an actuator depend on silence meaning "nothing changed".
+   */
+  SIoTStatus readGrantedLatest(const char *sourceDeviceId, SIoTRecordHandler handler);
+
   /** True once a 404 has latched. Cleared only by a reboot or `begin()` again. */
   bool isDeleted() const { return deleted_; }
 
@@ -286,6 +343,10 @@ class SIoTClient {
   bool addNamed(const char *name, Reading **slot);
   size_t encodePayload(uint8_t *out, size_t capacity, uint32_t timestamp);
   void buildAad(uint8_t *aad, uint64_t seq) const;
+  SIoTStatus fetchGranted(const char *sourceDeviceId, SIoTRecordHandler handler, uint64_t *cursor,
+                          bool newestFirst, uint8_t limit);
+  int exchange(const char *path, const char *body, String *response, size_t responseMax);
+  SIoTStatus refuseGranted(int code);
   void buildNonce(uint8_t *nonce, uint64_t seq) const;
   SIoTStatus sealAndSerialise(uint8_t *payload, size_t payloadLen, const uint8_t *key,
                               uint64_t seq, char *out, size_t capacity, size_t *written);

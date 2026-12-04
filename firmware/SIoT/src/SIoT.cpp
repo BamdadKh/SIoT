@@ -93,8 +93,7 @@ static const time_t PLAUSIBLE_EPOCH = 1600000000;
 /*
  * Hand-rolled for the same reason the provisioning sketch's is: the core's
  * libb64 does padded standard base64, which is the wrong alphabet and the wrong
- * padding for every value in this protocol. Encode only. Nothing here ever
- * decodes, because nothing is ever sent to this device.
+ * padding for every value in this protocol.
  */
 static const char B64URL[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -157,6 +156,7 @@ const char *SIoTStatusName(SIoTStatus status) {
     case SIoTStatus::DeviceUnknown: return "DeviceUnknown";
     case SIoTStatus::SequenceRefused: return "SequenceRefused";
     case SIoTStatus::ServerFailure: return "ServerFailure";
+    case SIoTStatus::NoGrant: return "NoGrant";
   }
   return "Unknown";
 }
@@ -716,29 +716,29 @@ static bool jsonString(const char *from, const char *to, const char *key, char *
   return true;
 }
 
-bool SIoTCommand::getInt(const char *name, long long *out) const {
+static bool mapInt(const uint8_t *map, size_t mapLen, const char *name, long long *out) {
   CborParser parser;
   CborValue it, found;
   int64_t value = 0;
-  if (cbor_parser_init(args_, argsLen_, 0, &parser, &it) != CborNoError) return false;
+  if (cbor_parser_init(map, mapLen, 0, &parser, &it) != CborNoError) return false;
   if (!cbor_value_is_map(&it) || cbor_value_map_find_value(&it, name, &found) != CborNoError) return false;
   if (!cbor_value_is_integer(&found) || cbor_value_get_int64(&found, &value) != CborNoError) return false;
   *out = value;
   return true;
 }
 
-bool SIoTCommand::getBool(const char *name, bool *out) const {
+static bool mapBool(const uint8_t *map, size_t mapLen, const char *name, bool *out) {
   CborParser parser;
   CborValue it, found;
-  if (cbor_parser_init(args_, argsLen_, 0, &parser, &it) != CborNoError) return false;
+  if (cbor_parser_init(map, mapLen, 0, &parser, &it) != CborNoError) return false;
   if (!cbor_value_is_map(&it) || cbor_value_map_find_value(&it, name, &found) != CborNoError) return false;
   return cbor_value_is_boolean(&found) && cbor_value_get_boolean(&found, out) == CborNoError;
 }
 
-bool SIoTCommand::getDouble(const char *name, double *out) const {
+static bool mapDouble(const uint8_t *map, size_t mapLen, const char *name, double *out) {
   CborParser parser;
   CborValue it, found;
-  if (cbor_parser_init(args_, argsLen_, 0, &parser, &it) != CborNoError) return false;
+  if (cbor_parser_init(map, mapLen, 0, &parser, &it) != CborNoError) return false;
   if (!cbor_value_is_map(&it) || cbor_value_map_find_value(&it, name, &found) != CborNoError) return false;
   if (cbor_value_is_double(&found)) return cbor_value_get_double(&found, out) == CborNoError;
   if (cbor_value_is_float(&found)) {
@@ -748,16 +748,16 @@ bool SIoTCommand::getDouble(const char *name, double *out) const {
     return true;
   }
   long long integer = 0;
-  if (!getInt(name, &integer)) return false;
+  if (!mapInt(map, mapLen, name, &integer)) return false;
   *out = (double)integer;
   return true;
 }
 
-bool SIoTCommand::getText(const char *name, char *out, size_t capacity) const {
+static bool mapText(const uint8_t *map, size_t mapLen, const char *name, char *out, size_t capacity) {
   if (out == nullptr || capacity == 0) return false;
   CborParser parser;
   CborValue it, found;
-  if (cbor_parser_init(args_, argsLen_, 0, &parser, &it) != CborNoError) return false;
+  if (cbor_parser_init(map, mapLen, 0, &parser, &it) != CborNoError) return false;
   if (!cbor_value_is_map(&it) || cbor_value_map_find_value(&it, name, &found) != CborNoError) return false;
   if (!cbor_value_is_text_string(&found)) return false;
   /* TinyCBOR NUL-terminates and fails when the buffer is too small, so this is
@@ -766,6 +766,28 @@ bool SIoTCommand::getText(const char *name, char *out, size_t capacity) const {
   if (cbor_value_copy_text_string(&found, out, &length, nullptr) != CborNoError) return false;
   out[length] = '\0';
   return true;
+}
+
+bool SIoTCommand::getInt(const char *name, long long *out) const {
+  return mapInt(args_, argsLen_, name, out);
+}
+bool SIoTCommand::getBool(const char *name, bool *out) const { return mapBool(args_, argsLen_, name, out); }
+bool SIoTCommand::getDouble(const char *name, double *out) const {
+  return mapDouble(args_, argsLen_, name, out);
+}
+bool SIoTCommand::getText(const char *name, char *out, size_t capacity) const {
+  return mapText(args_, argsLen_, name, out, capacity);
+}
+
+bool SIoTRecord::getInt(const char *name, long long *out) const {
+  return mapInt(readings_, readingsLen_, name, out);
+}
+bool SIoTRecord::getBool(const char *name, bool *out) const { return mapBool(readings_, readingsLen_, name, out); }
+bool SIoTRecord::getDouble(const char *name, double *out) const {
+  return mapDouble(readings_, readingsLen_, name, out);
+}
+bool SIoTRecord::getText(const char *name, char *out, size_t capacity) const {
+  return mapText(readings_, readingsLen_, name, out, capacity);
 }
 
 /**
@@ -1009,6 +1031,318 @@ SIoTStatus SIoTClient::pollCommands(SIoTCommandHandler handler) {
     fail("the command ack was not accepted; the commands will be offered again");
     return ackCode <= 0 ? SIoTStatus::NetworkFailure : SIoTStatus::Rejected;
   }
+  error_ = "";
+  return SIoTStatus::Ok;
+}
+
+/* --- granted reads (roadmap 8.3, design 9.4) ------------------------------ */
+
+static const char *GRANT_AAD_LABEL = "grant/v1";
+static const char *GRANTED_READ_LABEL = "siot/granted-read/v1";
+static const size_t GRANT_NONCE_BYTES = 12;
+static const size_t GRANT_BLOB_BYTES = GRANT_NONCE_BYTES + SIOT_KEY_BYTES + SIOT_TAG_BYTES;
+static const size_t CHALLENGE_BYTES = 56;
+/** One grant per key epoch of the source. Older epochs past this many are not tried. */
+static const size_t GRANT_KEYS_MAX = 4;
+static const uint8_t GRANTED_LIMIT_MAX = 8;
+static const size_t GRANTED_RESPONSE_MAX = 12288;
+/* The server's own ceiling on a record's ciphertext, and its base64url length. */
+static const size_t GRANTED_SEALED_MAX = 4096;
+static const size_t GRANTED_TEXT_MAX = 5464;
+
+static void putBigEndian(uint8_t *out, uint64_t value, int bytes) {
+  for (int i = 0; i < bytes; i += 1) {
+    out[i] = (uint8_t)((value >> (8 * (bytes - 1 - i))) & 0xff);
+  }
+}
+
+static bool gcmOpen(const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aadLen,
+                    const uint8_t *sealed, size_t sealedLen, uint8_t *plain) {
+  if (sealedLen <= SIOT_TAG_BYTES) return false;
+  const size_t plainLen = sealedLen - SIOT_TAG_BYTES;
+  mbedtls_gcm_context gcm;
+  mbedtls_gcm_init(&gcm);
+  const bool opened =
+      mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 8 * SIOT_KEY_BYTES) == 0 &&
+      mbedtls_gcm_auth_decrypt(&gcm, plainLen, nonce, SIOT_NONCE_BYTES, aad, aadLen,
+                               sealed + plainLen, SIOT_TAG_BYTES, sealed, plain) == 0;
+  mbedtls_gcm_free(&gcm);
+  return opened;
+}
+
+/**
+ * One request to a path under this device's own `/siot/devices/<id>`: a GET if
+ * `body` is null. Returns the HTTP status, or a value of 0 or less for a
+ * transport failure. -1000 means a body of unknown or excessive length, which is
+ * not read: an untrusted server must not be able to stream without bound.
+ */
+int SIoTClient::exchange(const char *path, const char *body, String *response, size_t responseMax) {
+  WiFiClientSecure tls;
+  tls.setCACert(caCertPem_);
+  tls.setTimeout(HTTP_TIMEOUT_MS / 1000);
+
+  char url[220];
+  snprintf(url, sizeof(url), "%s/siot/devices/%s/%s", baseUrl_, deviceIdText_, path);
+
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  if (!http.begin(tls, url)) return 0;
+
+  int code;
+  if (body == nullptr) {
+    code = http.GET();
+  } else if (body[0] == '\0') {
+    code = http.POST((uint8_t *)body, 0);
+  } else {
+    http.addHeader("Content-Type", "application/json");
+    code = http.POST((uint8_t *)body, strlen(body));
+  }
+
+  if (code == 200) {
+    if (http.getSize() < 0 || http.getSize() > (int)responseMax) {
+      code = -1000;
+    } else {
+      *response = http.getString();
+    }
+  }
+  http.end();
+  return code;
+}
+
+/** Turns a status other than 200 from a granted-read request into this library's terms. */
+SIoTStatus SIoTClient::refuseGranted(int code) {
+  if (code == -1000) {
+    fail("the server's answer is larger than this device will read; lower the limit");
+    return SIoTStatus::PayloadTooLarge;
+  }
+  if (code <= 0) {
+    fail("could not reach the server");
+    return SIoTStatus::NetworkFailure;
+  }
+  if (code == 403) {
+    fail("no grant from that device to this one");
+    return SIoTStatus::NoGrant;
+  }
+  if (code == 404) {
+    deleted_ = true;
+    fail("this device has been deleted on the server; reprovision the board");
+    return SIoTStatus::DeviceUnknown;
+  }
+  if (code >= 500) {
+    fail("the server failed to handle the request");
+    return SIoTStatus::ServerFailure;
+  }
+  fail("the server refused the granted read");
+  return SIoTStatus::Rejected;
+}
+
+SIoTStatus SIoTClient::readGranted(const char *sourceDeviceId, SIoTRecordHandler handler,
+                                   uint64_t *cursor, uint8_t limit) {
+  if (cursor == nullptr) {
+    fail("readGranted needs somewhere to keep its cursor");
+    return SIoTStatus::Rejected;
+  }
+  return fetchGranted(sourceDeviceId, handler, cursor, false, limit);
+}
+
+SIoTStatus SIoTClient::readGrantedLatest(const char *sourceDeviceId, SIoTRecordHandler handler) {
+  uint64_t unused = 0;
+  return fetchGranted(sourceDeviceId, handler, &unused, true, 4);
+}
+
+SIoTStatus SIoTClient::fetchGranted(const char *sourceDeviceId, SIoTRecordHandler handler,
+                                    uint64_t *cursor, bool newestFirst, uint8_t limit) {
+  if (!ready_) {
+    fail("begin() has not run, or it failed");
+    return SIoTStatus::NotBegun;
+  }
+  if (deleted_) {
+    fail("this device has been deleted on the server; reprovision the board");
+    return SIoTStatus::DeviceUnknown;
+  }
+  uint8_t sourceId[SIOT_DEVICE_ID_BYTES];
+  if (sourceDeviceId == nullptr || strlen(sourceDeviceId) != SIOT_DEVICE_ID_TEXT_BYTES - 1 ||
+      b64urlDecode(sourceDeviceId, strlen(sourceDeviceId), sourceId, sizeof(sourceId)) !=
+          (int)sizeof(sourceId)) {
+    fail("the source device id is not 22 characters of base64url");
+    return SIoTStatus::Rejected;
+  }
+  if (limit < 1) limit = 1;
+  if (limit > GRANTED_LIMIT_MAX) limit = GRANTED_LIMIT_MAX;
+
+  /* 1. The source's read keys, from every grant naming it, newest first. */
+  String response;
+  int code = exchange("grants", nullptr, &response, GRANTED_RESPONSE_MAX);
+  if (code != 200) return refuseGranted(code);
+
+  uint8_t grantAad[8 + 2 * SIOT_DEVICE_ID_BYTES];
+  memcpy(grantAad, GRANT_AAD_LABEL, 8);
+  memcpy(grantAad + 8, deviceId_, SIOT_DEVICE_ID_BYTES);
+  memcpy(grantAad + 8 + SIOT_DEVICE_ID_BYTES, sourceId, SIOT_DEVICE_ID_BYTES);
+
+  uint8_t keys[GRANT_KEYS_MAX][SIOT_KEY_BYTES];
+  size_t keyCount = 0;
+  static const char *GRANT_MARK = "\"device_b_id\":";
+  for (const char *at = strstr(response.c_str(), GRANT_MARK);
+       at != nullptr && keyCount < GRANT_KEYS_MAX;) {
+    const char *next = strstr(at + strlen(GRANT_MARK), GRANT_MARK);
+    const char *objectEnd = next != nullptr ? next : response.c_str() + response.length();
+
+    char idText[SIOT_DEVICE_ID_TEXT_BYTES], blobText[81];
+    uint8_t blob[GRANT_BLOB_BYTES];
+    if (jsonString(at, objectEnd, "device_b_id", idText, sizeof(idText)) &&
+        strcmp(idText, sourceDeviceId) == 0 &&
+        jsonString(at, objectEnd, "ciphertext", blobText, sizeof(blobText)) &&
+        b64urlDecode(blobText, strlen(blobText), blob, sizeof(blob)) == (int)sizeof(blob) &&
+        gcmOpen(dataKey_, blob, grantAad, sizeof(grantAad), blob + GRANT_NONCE_BYTES,
+                sizeof(blob) - GRANT_NONCE_BYTES, keys[keyCount])) {
+      keyCount += 1;
+    }
+    at = next;
+  }
+  if (keyCount == 0) {
+    sodium_memzero(keys, sizeof(keys));
+    fail("no grant from that device opens with this device's key");
+    return SIoTStatus::NoGrant;
+  }
+
+  /* 2. A fresh challenge, signed together with exactly what is being asked. */
+  code = exchange("challenge", "", &response, 256);
+  char challengeText[76];
+  uint8_t challenge[CHALLENGE_BYTES];
+  if (code != 200 ||
+      !jsonString(response.c_str(), response.c_str() + response.length(), "challenge",
+                  challengeText, sizeof(challengeText)) ||
+      b64urlDecode(challengeText, strlen(challengeText), challenge, sizeof(challenge)) !=
+          (int)sizeof(challenge)) {
+    sodium_memzero(keys, sizeof(keys));
+    if (code != 200) return refuseGranted(code);
+    fail("the server's challenge could not be read");
+    return SIoTStatus::Rejected;
+  }
+
+  const uint64_t after = newestFirst ? 0 : *cursor;
+  uint8_t message[20 + 2 * SIOT_DEVICE_ID_BYTES + CHALLENGE_BYTES + 8 + 8 + 1 + 2];
+  uint8_t *out = message;
+  memcpy(out, GRANTED_READ_LABEL, 20);
+  out += 20;
+  memcpy(out, deviceId_, SIOT_DEVICE_ID_BYTES);
+  out += SIOT_DEVICE_ID_BYTES;
+  memcpy(out, sourceId, SIOT_DEVICE_ID_BYTES);
+  out += SIOT_DEVICE_ID_BYTES;
+  memcpy(out, challenge, CHALLENGE_BYTES);
+  out += CHALLENGE_BYTES;
+  putBigEndian(out, after, 8);
+  putBigEndian(out + 8, 0, 8); /* no upper bound */
+  out[16] = newestFirst ? 1 : 0;
+  putBigEndian(out + 17, limit, 2);
+
+  uint8_t signature[SIOT_SIG_BYTES];
+  if (crypto_sign_ed25519_detached(signature, nullptr, message, sizeof(message), signSecret_) != 0) {
+    sodium_memzero(keys, sizeof(keys));
+    fail("signing the granted read failed");
+    return SIoTStatus::CryptoFailure;
+  }
+  char sigText[89];
+  b64urlEncode(signature, SIOT_SIG_BYTES, sigText);
+
+  char body[360];
+  snprintf(body, sizeof(body),
+           "{\"source_device_id\":\"%s\",\"challenge\":\"%s\",\"after_seq\":\"%llu\","
+           "\"before_seq\":\"0\",\"order\":\"%s\",\"limit\":%u,\"sig\":\"%s\"}",
+           sourceDeviceId, challengeText, (unsigned long long)after, newestFirst ? "desc" : "asc",
+           (unsigned)limit, sigText);
+
+  code = exchange("granted-records", body, &response, GRANTED_RESPONSE_MAX);
+  if (code != 200) {
+    sodium_memzero(keys, sizeof(keys));
+    return refuseGranted(code);
+  }
+
+  /* 3. Open each under the source's id and seq. */
+  uint8_t *sealed = (uint8_t *)malloc(GRANTED_SEALED_MAX);
+  uint8_t *plain = (uint8_t *)malloc(GRANTED_SEALED_MAX);
+  char *sealedText = (char *)malloc(GRANTED_TEXT_MAX);
+  if (sealed == nullptr || plain == nullptr || sealedText == nullptr) {
+    free(sealed);
+    free(plain);
+    free(sealedText);
+    sodium_memzero(keys, sizeof(keys));
+    fail("out of memory reading granted records");
+    return SIoTStatus::StorageFailure;
+  }
+
+  static const char *RECORD_MARK = "\"seq\":";
+  for (const char *at = strstr(response.c_str(), RECORD_MARK); at != nullptr;) {
+    const char *next = strstr(at + strlen(RECORD_MARK), RECORD_MARK);
+    const char *objectEnd = next != nullptr ? next : response.c_str() + response.length();
+    const char *here = at;
+    at = next;
+
+    char seqText[24], nonceText[24];
+    if (!jsonString(here, objectEnd, "seq", seqText, sizeof(seqText))) continue;
+    const uint64_t seq = strtoull(seqText, nullptr, 10);
+    /* Walking forwards, a record at or before the cursor has been seen. A server
+       repeating one gets nothing out of it. */
+    if (!newestFirst) {
+      if (seq <= *cursor) continue;
+      *cursor = seq;
+    }
+
+    uint8_t nonce[SIOT_NONCE_BYTES], expected[SIOT_NONCE_BYTES];
+    memset(expected, 0, 4);
+    putBigEndian(expected + 4, seq, 8);
+    if (!jsonString(here, objectEnd, "nonce", nonceText, sizeof(nonceText)) ||
+        b64urlDecode(nonceText, strlen(nonceText), nonce, sizeof(nonce)) != (int)sizeof(nonce) ||
+        memcmp(nonce, expected, sizeof(nonce)) != 0 ||
+        !jsonString(here, objectEnd, "ciphertext", sealedText, GRANTED_TEXT_MAX)) {
+      continue;
+    }
+    const int sealedLen =
+        b64urlDecode(sealedText, strlen(sealedText), sealed, GRANTED_SEALED_MAX);
+    if (sealedLen <= (int)SIOT_TAG_BYTES) continue;
+
+    uint8_t aad[SIOT_AAD_BYTES];
+    aad[0] = PROTOCOL_VERSION;
+    memcpy(aad + 1, sourceId, SIOT_DEVICE_ID_BYTES);
+    aad[1 + SIOT_DEVICE_ID_BYTES] = RECORD_TYPE_V1;
+    putBigEndian(aad + 2 + SIOT_DEVICE_ID_BYTES, seq, 8);
+
+    bool opened = false;
+    for (size_t i = 0; i < keyCount && !opened; i += 1) {
+      opened = gcmOpen(keys[i], nonce, aad, sizeof(aad), sealed, (size_t)sealedLen, plain);
+    }
+    if (!opened) continue;
+
+    const size_t plainLen = (size_t)sealedLen - SIOT_TAG_BYTES;
+    CborParser parser;
+    CborValue root, field;
+    uint64_t timestamp = 0;
+    if (cbor_parser_init(plain, plainLen, 0, &parser, &root) == CborNoError &&
+        cbor_value_is_map(&root) &&
+        cbor_value_map_find_value(&root, "t", &field) == CborNoError &&
+        cbor_value_is_unsigned_integer(&field) &&
+        cbor_value_get_uint64(&field, &timestamp) == CborNoError &&
+        cbor_value_map_find_value(&root, "r", &field) == CborNoError && cbor_value_is_map(&field)) {
+      SIoTRecord record;
+      record.seq_ = seq;
+      record.timestamp_ = (uint32_t)timestamp;
+      record.readings_ = cbor_value_get_next_byte(&field);
+      CborValue end = field;
+      if (cbor_value_advance(&end) == CborNoError) {
+        record.readingsLen_ = (size_t)(cbor_value_get_next_byte(&end) - record.readings_);
+        if (handler != nullptr) handler(record);
+        if (newestFirst) at = nullptr; /* only the newest that opens */
+      }
+    }
+    sodium_memzero(plain, plainLen);
+  }
+
+  free(sealed);
+  free(plain);
+  free(sealedText);
+  sodium_memzero(keys, sizeof(keys));
   error_ = "";
   return SIoTStatus::Ok;
 }
