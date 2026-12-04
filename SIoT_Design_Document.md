@@ -342,6 +342,17 @@ Once Device A holds `device_B_data_key`, it is not limited to a live feed from B
 
 This must be surfaced in the UI before a grant is created. A user who believes "revoke" means "A can no longer read B" will be wrong in a way that matters.
 
+### 9.4 How a granted device reads
+
+A device holds no session, so Device A authenticates the read the way it authenticates everything else, with its own Ed25519 key. The server checks that the signature is A's and that a grant row (A, B) exists, and returns B's ciphertext, exactly what B's owner would get.
+
+- Freshness is a **server challenge**, not a timestamp, because a device may have no clock. Issuing one stores nothing (it carries an expiry and a server HMAC); it is marked spent when a valid signature uses it, so a captured request cannot be replayed to watch B's records arrive.
+- The signed message names the source, the challenge and the page bounds, and starts with its own label, so it cannot be confused with a record or an ack.
+- The route serves B's whole history, because 9.2 already says a grant covers past and future. Filtering by grant date would protect nothing: A holds the key either way.
+- The server learns when A reads B. It already knows the grant exists (13.1); the read times are new metadata.
+
+**A limit worth knowing.** A reader verifies B's records by their GCM tag, under a key every grantee of B also holds. A second grantee working with the server could therefore forge records "from B" to A. The signature in 9.1 would stop that, but only if A had B's public key from somewhere other than the server, and the grant blob does not carry it. This is open.
+
 ---
 
 ## 10. Client Verification System

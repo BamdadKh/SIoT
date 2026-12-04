@@ -314,9 +314,8 @@ of it, so it would be 64 bytes per record buying a check the decryption already 
 `created_at` is the server's arrival time and is only as trustworthy as the server; the
 device's own `t` is inside the ciphertext, and the two are different claims.
 
-A device that has been *granted* another device's data reads `GET /siot/devices/:device_id/grants`
-instead, which is public because a device holds no session (design 9.3). That is Phase 8 and
-is out of scope for this document.
+A device that has been *granted* another device's data cannot use that route. It uses the two
+below ("Grant blobs" and "Reading a granted device's records").
 
 ### Grant blobs
 
@@ -335,6 +334,60 @@ because one `device_A_data_key` seals one grant per pairing, far below the birth
 When B's `DEVICE_SECRET` rotates there is a new grant; keep the old ones, each opens a
 different slice of B's history. No published vector yet: the unit tests in
 `frontend/test/grant.test.js` are the reference.
+
+A device finds the grants naming it with `GET /siot/devices/<DEVICE_ID>/grants` (public, a device
+holds no session): `{ "grants": [{ "device_b_id", "ciphertext", "created_at" }] }`, newest first.
+
+### Reading a granted device's records
+
+Two requests. First ask for a challenge, then sign it together with what you want.
+
+```http
+POST /siot/devices/<DEVICE_ID_A>/challenge          (no body)
+200  { "challenge": "<56 bytes, base64url>" }
+```
+
+```http
+POST /siot/devices/<DEVICE_ID_A>/granted-records
+Content-Type: application/json
+
+{
+  "source_device_id": "<DEVICE_ID_B, base64url>",
+  "challenge":        "<as received>",
+  "after_seq":        "<decimal string; \"0\" for no lower bound>",
+  "before_seq":       "<decimal string; \"0\" for no upper bound>",
+  "order":            "asc" | "desc",
+  "limit":            1..500,
+  "sig":              "<64 bytes, base64url>"
+}
+```
+
+Every field is required. `sig` is Ed25519 by **A's** signing key over these bytes, concatenated:
+
+| Bytes | Value |
+| --- | --- |
+| 20 | utf8 `siot/granted-read/v1` |
+| 16 | `DEVICE_ID_A` |
+| 16 | `DEVICE_ID_B` |
+| 56 | the challenge, decoded |
+| 8 | `after_seq`, big-endian |
+| 8 | `before_seq`, big-endian |
+| 1 | order: `0` ascending, `1` descending |
+| 2 | `limit`, big-endian |
+
+The response is the same `{ records: [{ seq, nonce, ciphertext, created_at }] }` the owner's route
+returns, with exclusive bounds. Decrypt each under `device_B_data_key`, building the nonce and
+AAD from `DEVICE_ID_B` and `seq` (sections 4 and 5), and refuse a record whose `nonce` is not
+`0x00000000 || seq`. A record that will not open under one epoch's key may open under another's.
+
+A challenge lives 60 seconds and is good for one answered request; ask for a new one per page.
+
+| Status | Meaning |
+| --- | --- |
+| `400` | Malformed or missing field. |
+| `401` | Challenge not issued by this server, expired or already used; or a signature that does not verify. Ask for a new challenge once; if it still fails, the message or key is wrong. |
+| `403` | No grant from B to A. This is also the answer when B has been deleted. |
+| `404` | A itself is not registered. Stop. |
 
 ### Commands
 

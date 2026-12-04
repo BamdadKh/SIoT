@@ -12,7 +12,6 @@ import { Type } from '@sinclair/typebox';
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
 import {
   Base64UrlBytes,
-  Base64UrlVariableBytes,
   decodeBase64Url,
   encodeBase64Url,
 } from '../lib/base64url.js';
@@ -25,21 +24,20 @@ import {
   clearThrottle,
   registerFailure,
 } from '../lib/rate-limit.js';
+import {
+  RECORDS_PAGE_DEFAULT,
+  RECORDS_PAGE_MAX,
+  recordPage,
+  RecordsListResponse,
+} from '../lib/record-page.js';
 import { parseSeq, SeqString } from '../lib/seq.js';
 import {
   DEVICE_ID_BYTES,
   LOGIN_KEY_BYTES,
-  NONCE_BYTES,
-  RECORD_CIPHERTEXT_MAX_BYTES,
-  RECORD_CIPHERTEXT_MIN_BYTES,
   SIGN_PUB_BYTES,
 } from '../lib/wire-format.js';
 
 const DeviceId = Base64UrlBytes(DEVICE_ID_BYTES, '128-bit device identifier');
-
-/** Page size bounds for `GET /devices/:device_id/records` (roadmap 6.2). */
-const RECORDS_PAGE_DEFAULT = 100;
-const RECORDS_PAGE_MAX = 500;
 
 const RegisterDeviceBody = Type.Object(
   {
@@ -103,21 +101,6 @@ const RecordsQuery = Type.Object({
     Type.Union([Type.Literal('asc'), Type.Literal('desc')], { default: 'asc' }),
   ),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: RECORDS_PAGE_MAX })),
-});
-
-const RecordsListResponse = Type.Object({
-  records: Type.Array(
-    Type.Object({
-      seq: SeqString,
-      nonce: Base64UrlBytes(NONCE_BYTES, '0x00000000 || seq'),
-      ciphertext: Base64UrlVariableBytes(
-        RECORD_CIPHERTEXT_MIN_BYTES,
-        RECORD_CIPHERTEXT_MAX_BYTES,
-        'AES-256-GCM(device_data_key, nonce, CBOR{t,r}, AAD)',
-      ),
-      created_at: Type.String({ format: 'date-time' }),
-    }),
-  ),
 });
 
 export const deviceRoutes: FastifyPluginAsyncTypebox = async (app) => {
@@ -370,49 +353,20 @@ export const deviceRoutes: FastifyPluginAsyncTypebox = async (app) => {
       const bound = (value: string | undefined) => {
         if (value === undefined) return undefined;
         try {
-          return parseSeq(value).toString();
+          return parseSeq(value);
         } catch (err) {
           throw httpError(400, (err as Error).message);
         }
       };
       const afterSeq = bound(req.query.after_seq);
       const beforeSeq = bound(req.query.before_seq);
-      const limit = req.query.limit ?? RECORDS_PAGE_DEFAULT;
-      // Not interpolated from the query value: an enum the schema already
-      // narrowed to two literals, mapped through this table rather than
-      // concatenated, so the SQL string stays a constant either way.
-      const direction = req.query.order === 'desc' ? 'desc' : 'asc';
-
-      // Built rather than fixed, because a sentinel upper bound would have to be
-      // a literal above the uint64 range and that is a number to get wrong once.
-      const params: unknown[] = [deviceId];
-      const conditions = ['device_id = $1'];
-      if (afterSeq !== undefined) conditions.push(`seq > $${params.push(afterSeq)}`);
-      if (beforeSeq !== undefined) conditions.push(`seq < $${params.push(beforeSeq)}`);
-
-      const rows = await app.pg.query<{
-        seq: string;
-        nonce: Buffer;
-        ciphertext: Buffer;
-        created_at: Date;
-      }>(
-        `select seq, nonce, ciphertext, created_at
-           from records
-          where ${conditions.join(' and ')}
-          order by seq ${direction}
-          limit $${params.push(limit)}`,
-        params,
-      );
-
       reply.header('cache-control', 'no-store');
-      return {
-        records: rows.rows.map((row) => ({
-          seq: row.seq,
-          nonce: encodeBase64Url(row.nonce),
-          ciphertext: encodeBase64Url(row.ciphertext),
-          created_at: row.created_at.toISOString(),
-        })),
-      };
+      return recordPage(app.pg, deviceId, {
+        afterSeq,
+        beforeSeq,
+        order: req.query.order ?? 'asc',
+        limit: req.query.limit ?? RECORDS_PAGE_DEFAULT,
+      });
     },
   );
 };

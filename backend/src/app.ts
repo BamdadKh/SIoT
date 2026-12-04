@@ -13,6 +13,7 @@ import { changePasswordRoutes } from './routes/change-password.js';
 import { commandRoutes, deviceCommandRoutes } from './routes/commands.js';
 import { deviceRoutes } from './routes/devices.js';
 import { deviceGrantRoutes, grantRoutes } from './routes/grants.js';
+import { grantedReadRoutes } from './routes/granted-read.js';
 import { healthRoutes } from './routes/health.js';
 import { recordRoutes } from './routes/records.js';
 import { sessionRoutes } from './routes/session.js';
@@ -115,6 +116,11 @@ export async function buildApp() {
       // device polls for its own queued commands and acks them by signature, and
       // holds no session either way (design Section 11, roadmap 11.2/11.3/11.4).
       await mount.register(deviceCommandRoutes);
+
+      // Public for the same reason: a granted device reads its source's records
+      // by signing a challenge (design 9.4). The signature and the grant row are
+      // the authorization, checked inside.
+      await mount.register(grantedReadRoutes);
 
       // Authenticated: the hook belongs to this scope, so anything registered here
       // is protected by construction. New routes go inside unless there is a reason

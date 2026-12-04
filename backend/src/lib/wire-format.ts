@@ -107,3 +107,15 @@ export const COMMAND_CIPHERTEXT_MAX_BYTES = 1024;
  * two must not look coupled by accident.
  */
 export const COMMAND_NONCE_BYTES = 12;
+
+/**
+ * The granted-read challenge, design Section 9.4:
+ * `expiry(8B) || random(16B) || HMAC-SHA256(32B)`. Opaque to the device, which
+ * signs it and sends it back. The TTL only has to cover one round trip on a
+ * slow link.
+ */
+export const CHALLENGE_BYTES = 56;
+export const CHALLENGE_TTL_SECONDS = 60;
+
+/** Domain separation for the granted-read signature. */
+export const GRANTED_READ_LABEL = 'siot/granted-read/v1';
