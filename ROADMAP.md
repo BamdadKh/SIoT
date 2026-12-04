@@ -1113,6 +1113,9 @@ Phase 3.2 is done. Phase 3 is not: 3.3 (password change) is next.
 > Walked against fixed props (picker, armed panel, way out), not against a server: the grant
 > has not been created end to end from this screen, same gap as 7.1's save.
 
+> Since run end to end: a grant created from this screen against the dev server opens and reads
+> (see 8.3).
+
 ### 8.2 Grant storage — server
 - [x] `grants` table: id, device_a_id, device_b_id, ciphertext, created_at — migration `1785650000000_grants.js`. Deliberately **no** uniqueness constraint on `(device_a_id, device_b_id)`: design 9.3 says old data must stay readable by A forever, which depends on A being able to fetch the grant that wrapped the *old* `device_B_data_key` after B rotates; upserting on re-grant would destroy that row. Multiple grants per pair, one per key epoch, newest first
 - [x] Route `POST /grants` (authenticated, must own both devices or have rights — decide policy) — `src/routes/grants.ts`. **Policy decided:** must own both. There is no cross-user device-sharing primitive anywhere else in the design or roadmap, so a grant between two different users' devices has no authorization to check yet; this is the policy to revisit if that changes. Ownership of both devices is checked in one query (`select ... where owner_user_id = $1 and device_id in ($2, $3)`, `rowCount !== 2`), not two, so there is no window between checking A and checking B for either to change hands
@@ -1130,15 +1133,34 @@ Phase 3.2 is done. Phase 3 is not: 3.3 (password change) is next.
 - [ ] Use resulting `device_B_data_key` to decrypt B's records fetched from server
 - [ ] Test: A can read B's historical + live records without any always-on relay
 
-> **Blocked on a decision, found while reading the code for this item.** `GET
-> /devices/:id/records` is session-authenticated and owner-scoped, and a device holds no session.
-> So Device A can fetch and open a grant (`GET /devices/:id/grants` is public), but has no way to
-> fetch B's records. Fixing it needs a new device-authenticated read route, and the open question
-> is how it authorizes: probably an Ed25519-signed request from A (as the command ack is) plus a
-> check that a grant row `(A, B)` exists. That is a new security boundary, so it wants a design
-> note before code. Also unresolved: replay protection for a signed read (a timestamp or a
-> server nonce), and whether a grant should expose B's full history through that route or only
-> records after the grant. Nothing in 8.3 was built for this reason.
+> **Built; the three items wait on a board.** The blocker was that `GET /devices/:id/records`
+> needs a session and a device has none. **Decided (design 9.4):** a new public route,
+> authenticated by A's Ed25519 signature over a single-use server challenge, the source id and
+> the page bounds, and authorized by the grant row (A, B). A challenge rather than a timestamp
+> because a device may have no clock; it is stateless to issue. The route serves B's whole
+> history, since 9.2 already says a grant covers it. `routes/granted-read.ts`, 11 tests in
+> `backend/test/granted-read.test.ts`, byte layout in `docs/protocol.md`.
+>
+> Firmware: `readGranted` / `readGrantedLatest` in `firmware/SIoT/`, example `GrantReader`.
+>
+> **Verified without hardware:** a grant made from the real UI was opened by a script playing
+> device A with the shipped client crypto and the protocol's signing layout, against the dev
+> server: 403 before the grant, then the source's three readings opened, the source's
+> notification not (another key), nothing new readable after rotation, and 403 once the source
+> was deleted.
+>
+> **The firmware logic was also run, on a PC rather than a board:** `SIoT.cpp` compiled in WSL
+> against mbedTLS 3.6, libsodium and TinyCBOR, with stand-ins for the Arduino HTTP, TLS and
+> NVS classes, against the dev server. Its uploads opened with the browser's keys; a reader
+> walked a source's history, took the newest reading past a notification, got `NoGrant`
+> without a grant, and read both key epochs after a rotation and a new grant; a command was
+> received and acked. **Not compiled for the ESP32** (the toolchain would not download in
+> reasonable time), so this says nothing about that build, memory use, `HTTPClient` or
+> `WiFiClientSecure`.
+>
+> **Open, found while writing this:** every grantee of B holds the key B's records are checked
+> with, so a second grantee working with the server could forge records "from B" to A. Closing
+> it means the grant also carrying B's public key and A verifying signatures (design 9.4).
 
 ### 8.4 Revocation flow
 - [x] UI messaging: "revoke" = rotate B's `DEVICE_SECRET` via re-provisioning, old data stays readable by A forever
@@ -1168,7 +1190,11 @@ Phase 3.2 is done. Phase 3 is not: 3.3 (password change) is next.
       revealed-credential hardware) is not built. 9 new tests in
       `test/device-rotation.test.js`
 
-> **Not run end to end.** Docker was not running, so neither the route nor the screen has
+> **Since run end to end, with a fake board** (2026-12-04, see the note under Open Risks): the
+> rotation kept the id, wrote a new secret, refused an upload under the old key (401), accepted
+> the new one, and the old readings still opened. A real board has still not been written.
+>
+> Earlier: **Not run end to end.** Docker was not running, so neither the route nor the screen has
 > touched a server; the backend typechecks, and the screen was looked at with fixed props,
 > which caught it claiming "no device holds a grant" when the check had merely failed. A board
 > is needed for the write. 8.3 firmware consuming grants should try every grant row for a
@@ -1669,6 +1695,20 @@ server still cannot tell an alert from a reading) and involves no third-party pu
 - [ ] A compromised device holding a grant: it reads everything the grant covers, and revoking means rotating and re-provisioning (design 9.3)
 - [ ] Delayed commands (11.3), if the citation proposed in 9.4 is not adopted
 - [ ] Hiding that an instruction was sent: padding (9.4) makes sizes match, but instructions use their own route, so this needs a constant stream towards the device from a client that stays running
+
+---
+
+## End-to-end walk, 2026-12-04
+
+The real client and server were driven by a headless browser, with a stub standing in for Web
+Serial and a script playing the devices using the secrets the stub was given. This supersedes
+the "not walked in a browser" and "not run against a server" notes above for: sign-up, adding a
+device (4.4), the device list and notifications with mark-as-read (10.3, 10.4), describing and
+saving fields (7.1), the dashboard switch queueing a command the device key opens (11.5),
+readings with a gap and a restart (6.3), CSV download (6.4), granting (8.1), granted reads (8.3),
+rotation (8.4), unlock after reload, and delete (4.9). All passed. **Not covered:** anything on
+hardware, JSON download, layout reordering, and the occupied-board and orphan paths. The script
+was throwaway and is not in the repository.
 
 ---
 

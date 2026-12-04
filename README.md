@@ -196,26 +196,25 @@ between devices, secret rotation, and lossless export.
 | 5. ESP32 library and wire protocol | ✅ |
 | 6. Server-side record validation | ✅ |
 | 7. Dashboard and schemas | ✅ (one item open) |
-| 8. Inter-device grants | 🚧 device-side consumption pending |
+| 8. Inter-device grants | 🚧 built, not yet run on a board |
 | 9. Hardening (plugin sandbox, cert rotation, flash encryption) | ⏳ not started |
 | 10. Device notifications | 🚧 in progress |
 | 11. Device commands (dashboard to device) | 🚧 in progress |
 | 12. Client verification extension | ⏳ not started |
 | 13. Mobile app | ⏳ not started |
 
-Known gaps, stated plainly: `backend/` has no automated test suite yet (it has been verified by
-hand against a running server), the React screens are not covered by tests, the client
-verification extension does not exist yet (so a malicious server could swap the client code),
-and there is no
-account recovery in v1. Forgetting the password loses the account, by design, until a recovery
-mechanism exists that is no weaker than the password itself.
+Known gaps, stated plainly: the React screens are not covered by automated tests, the newest
+firmware (reading a granted device) has not run on a board, the client verification extension
+does not exist yet (so a malicious server could swap the client code), and there is no account
+recovery in v1. Forgetting the password loses the account, by design, until a recovery mechanism
+exists that is no weaker than the password itself.
 
 ## Planned
 
 - **Instructions to devices, from the web or a phone.** An instruction to a device you own is
   encrypted on your side, the server queues it as ciphertext, and the device picks it up and
-  refuses replays. In the web app a switch on the dashboard sends one, though that has not been
-  run against a server or a board yet ([Phase 11](ROADMAP.md)). Sending from a phone comes with
+  refuses replays. In the web app a switch on the dashboard sends one; it has been run against a real
+  server with a script standing in for the board ([Phase 11](ROADMAP.md)). Sending from a phone comes with
   the mobile app.
 - **A mobile app** (still vague, to be designed later). Devices, readings and instructions from a
   phone, with notifications raised by constantly polling the server and decrypting on the phone,

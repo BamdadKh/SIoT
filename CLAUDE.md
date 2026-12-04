@@ -813,3 +813,17 @@ suite reaches them directly, and `protocol-vectors.test.js` re-derives every pub
 from scratch.
 The screens themselves are still uncovered, same gap as the rest of the client and all of
 `backend/`.
+
+**Phase 8.3 is built: a granted device reads its source's records (design 9.4).** A device has
+no session, so `POST /devices/:id/challenge` then `POST /devices/:id/granted-records`
+(`routes/granted-read.ts`, public scope): an Ed25519 signature over a stateless, single-use
+challenge, the source id and the page bounds, authorized by the grant row. The records query is
+shared with the owner's route in `lib/record-page.ts`. Firmware has `readGranted` and
+`readGrantedLatest`; run on a PC against the live server with Arduino stand-ins, **not yet
+compiled for the ESP32 or run on a board**. Open: a co-grantee working with the server
+could forge a source's records to a reader, because the grant carries no public key.
+
+**End-to-end walk, 2026-12-04**: the UI flows from add device through rotate and delete passed
+against the dev servers with a stubbed Web Serial board (ROADMAP.md lists what was covered).
+`app/src/lib/delete-device.js` now holds the two-step delete. The backend suite is 36 cases and
+the frontend suite 265.
